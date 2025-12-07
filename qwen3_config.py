@@ -64,6 +64,7 @@ class Qwen3Config:
         self.eos_token_id = eos_token_id
         self.torch_dtype = torch_dtype
         self.transformers_version = transformers_version
+        self.layer_types = ["self_attention"] * num_hidden_layers
 
         # Handle additional kwargs
         for key, value in kwargs.items():

@@ -118,6 +118,8 @@ class Qwen3RotaryEmbedding(nn.Module):
             tuple: (cos, sin) 分别为余弦和正弦位置编码张量
         """
         # 扩展inv_freq张量以匹配position_ids的批次大小
+        # inv_freq.shape = [1, head_dim//2, 1]
+        # inv_freq_expanded.shape = [batch_size, head_dim//2, 1]
         inv_freq_expanded = self.inv_freq[None, :, None].float().expand(position_ids.shape[0], -1, 1).to(x.device)
         # 扩展position_ids张量以支持矩阵运算
         position_ids_expanded = position_ids[:, None, :].float()
@@ -129,6 +131,7 @@ class Qwen3RotaryEmbedding(nn.Module):
             # 通过矩阵乘法计算位置频率：
             # inv_freq_expanded.shape: [batch_size, head_dim//2, 1]
             # position_ids_expanded.shape: [batch_size, 1, seq_length]
+            
             # 矩阵相乘后得到: [batch_size, head_dim//2, seq_length]
             # 转置后得到: [batch_size, seq_length, head_dim//2]
             # 这样每个位置的每个维度都有对应的位置编码频率
@@ -231,106 +234,6 @@ def eager_attention_forward(
     # [bs, n_heads, seq_len, head_hidden] -> [bs, seq_len, n_heads, head_hidden]
     attn_output = attn_output.transpose(1, 2).contiguous()
     return attn_output, attn_weights
-
-
-def cached_attention_forward(
-    module: nn.Module,
-    query: torch.Tensor,   # [B, H, q_new, D]
-    key: torch.Tensor,     # [B, H_kv, q_new, D]  只传“新 token”的 K
-    value: torch.Tensor,   # [B, H_kv, q_new, D]  只传“新 token”的 V
-    attention_mask: Optional[torch.Tensor],  # 形如 [B, 1, q_new, past_len+q_new] 的加性掩码(可None)
-    scaling: float,
-    dropout: float = 0.0,
-    past_key_value: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
-    cache_position: Optional[torch.LongTensor] = None,
-    use_sdpa: bool = True,
-    return_attn_weights: bool = False,
-    **kwargs,
-):
-    """
-    解码阶段的多头注意力（带 KV cache）。
-    关键点：
-      - 只对“新来的 q_new 个 query token”计算注意力；
-      - K/V 采用预分配缓存 + 原位写入（如有 cache_position），避免每步 torch.cat；
-      - 尽量用 F.scaled_dot_product_attention（SDPA）以节省显存与加速。
-    约定：
-      - query/key/value 输入仅包含“新步”的长度 q_new；
-      - past_key_value 若存在，应是缓存区（可比当前长度更长），我们只使用 [:, :, :cur_len] 有效部分。
-    """
-    B, H, q_new, D = query.shape
-    _, H_kv, kv_new, _ = key.shape
-    assert kv_new == q_new, "在自回归解码里，当前步的 K/V 长度应与当前步的 Q 一致"
-
-    # 1) 维护/更新 KV 缓存（更推荐原位写入，而不是 cat）
-    if past_key_value is None:
-        # 若没有缓存，就以当前步作为“起始缓存”
-        # 也可以在外部预分配 [B, H_kv, max_len, D]，并传入 cache_position 做原位写入
-        k_cache = key
-        v_cache = value
-        cur_len = q_new
-    else:
-        k_cache, v_cache = past_key_value  # 期望是 [B, H_kv, max_len, D] 的“缓存区”
-        if cache_position is None:
-            # 回退方案：concat（简单但会有 O(L^2) 搬运，不推荐长序列）
-            k_cache = torch.cat([k_cache, key], dim=2)
-            v_cache = torch.cat([v_cache, value], dim=2)
-            cur_len = k_cache.shape[2]
-        else:
-            # 原位写入（推荐）：将当前步 K/V 放到 cache 中相应位置
-            # cache_position 形如 [q_new] 或 [B, q_new]，内容是要写入的绝对时间步索引
-            # 这里我们假设 cache 已按最大长度预分配好
-            # 支持跨 batch 的不同位置时，需要稍作扩展；下例为统一位置的常用情形
-            pos = cache_position  # shape [q_new] 或 [B, q_new]
-            if pos.dim() == 1:
-                # 统一位置（例如 [past_len, past_len+1, ...]）
-                k_cache[:, :, pos, :] = key
-                v_cache[:, :, pos, :] = value
-                cur_len = int(pos.max().item()) + 1
-            else:
-                # 每个样本位置不同的情形（一般推理里较少用），逐样本写入
-                # pos: [B, q_new]
-                for b in range(B):
-                    k_cache[b, :, pos[b], :] = key[b]
-                    v_cache[b, :, pos[b], :] = value[b]
-                cur_len = int(pos.max().item()) + 1
-
-    present_key_value = (k_cache, v_cache)
-
-    # 2) 取出“当前有效长度”的 K/V，并做 GQA 的头复制
-    k_eff = k_cache[:, :, :cur_len, :]                        # [B, H_kv, T, D]
-    v_eff = v_cache[:, :, :cur_len, :]
-    k_states = repeat_kv(k_eff, module.num_key_value_groups)  # [B, H, T, D]
-    v_states = repeat_kv(v_eff, module.num_key_value_groups)  # [B, H, T, D]
-
-    # 3) 用 SDPA（更省内存/可走 FlashAttention）或回退到显式 MatMul
-    if use_sdpa and not return_attn_weights:
-        # 注意：对解码步来说，q_new 通常很小（1），因此权重不会被物化成巨型张量
-        # 如果没有显式掩码而且就是标准自回归，可以设 is_causal=True
-        is_causal = attention_mask is None
-        attn_out = F.scaled_dot_product_attention(
-            query,              # [B, H, q_new, D]
-            k_states,           # [B, H, T,    D]
-            v_states,           # [B, H, T,    D]
-            attn_mask=attention_mask,       # 形如 [B, 1, q_new, T] 的加性 mask 或 None
-            dropout_p=dropout if module.training else 0.0,
-            is_causal=is_causal
-        )                       # [B, H, q_new, D]
-        # 变回 [B, q_new, H, D]
-        attn_output = attn_out.transpose(1, 2).contiguous()
-        attn_weights = None
-        return attn_output, attn_weights, present_key_value
-
-    # 4) 回退路径：显式计算注意力（需要权重时走这里）
-    #    仍然只对 q_new 个 query 计算，避免重复历史计算；但 softmax 的“列”仍是长度 T 的所有 key
-    attn_scores = torch.matmul(query, k_states.transpose(2, 3)) * scaling  # [B, H, q_new, T]
-    if attention_mask is not None:
-        attn_scores = attn_scores + attention_mask  # 加性 mask（padding/causal/alibi等）
-
-    attn_weights = F.softmax(attn_scores, dim=-1, dtype=torch.float32).to(query.dtype)
-    attn_weights = F.dropout(attn_weights, p=dropout, training=module.training)
-    ctx = torch.matmul(attn_weights, v_states)  # [B, H, q_new, D]
-    attn_output = ctx.transpose(1, 2).contiguous()  # [B, q_new, H, D]
-    return attn_output, attn_weights, present_key_value
 
 
 class Qwen3Attention(nn.Module):
@@ -456,7 +359,7 @@ class Qwen3MLP(nn.Module):
         down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
         return down_proj
 
-class Qwen3DecoderLayer(GradientCheckpointingLayer):
+class Qwen3DecoderLayer(nn.Module):
     def __init__(self, config: Qwen3Config, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
